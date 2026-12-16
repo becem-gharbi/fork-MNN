@@ -173,7 +173,13 @@ inline std::string evaluatedPromptText(const std::string& rendered, const std::v
     for (size_t i = prefixTokens; i < evaluatedTokens; ++i) {
         text += decode(history[i]);
     }
-    return rendered.compare(0, text.size(), text) == 0 ? text : std::string();
+    if (rendered.compare(0, text.size(), text) == 0) {
+        return text;
+    }
+    if (!rendered.empty() && text.compare(0, rendered.size(), rendered) == 0) {
+        return text;
+    }
+    return {};
 }
 
 }  // namespace Transformer
