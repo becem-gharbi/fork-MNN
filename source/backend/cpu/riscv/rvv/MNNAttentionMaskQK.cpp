@@ -34,9 +34,12 @@ void MNNAttentionMaskQK_RVV(float* qkPacked, const float* scale, size_t seqLen, 
         return;
     }
 
-    const bool fullMask = maskElementSize == (seqLen + padKvSeqLen) * (kvSeqLen + padKvSeqLen);
-    const int gapLen = fullMask ? 0 : static_cast<int>(kvSeqLen - seqLen);
-    const int maskCols = fullMask ? kvSeqLen + padKvSeqLen : static_cast<int>(seqLen) + padKvSeqLen;
+    const bool exactWidth = maskElementSize == (seqLen + padKvSeqLen) * (kvSeqLen + padKvSeqLen);
+    const bool capacityWidth = !exactWidth && padKvSeqLen == 0 && seqLen == 1 && maskElementSize >= (size_t)kvSeqLen;
+    const int gapLen = (exactWidth || capacityWidth) ? 0 : static_cast<int>(kvSeqLen - seqLen);
+    const int maskCols = exactWidth ? kvSeqLen + padKvSeqLen
+                                    : (capacityWidth ? static_cast<int>(maskElementSize)
+                                                     : static_cast<int>(seqLen) + padKvSeqLen);
     const size_t kvBlockCount = UP_DIV(processedKvSeq, pack);
 
     for (size_t i = 0; i < kvBlockCount; ++i) {

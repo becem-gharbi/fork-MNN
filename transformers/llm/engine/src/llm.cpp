@@ -1855,6 +1855,25 @@ VARP Llm::gen_attention_mask(int seq_len) {
         // full and sliding mix, using normal mask
         if (mConfig->attention_type() == "mix") {
             // Plane 0 full causal, plane 1 sliding window; the graph picks one per layer.
+            if (seq_len == 1 && mConfig->backend_type() == "cpu") {
+                // Keep the decode mask width fixed across tokens to avoid a full
+                // Session re-encode whenever the KV length grows. CPUAttention
+                // reads the leading kv_seq_len columns of each row.
+                int maskCols = 512;
+                while (maskCols < kv_seq_len) {
+                    maskCols <<= 1;
+                }
+                attentionMask = _Input({2, 1, 1, 1, maskCols}, NCHW, halide_type_of<float>());
+                auto ptr = attentionMask->writeMap<float>();
+                std::fill(ptr, ptr + maskCols, 0.0f);
+                std::fill(ptr + maskCols, ptr + 2 * maskCols, 0.0f);
+                const int masked = kv_seq_len - mConfig->sliding_window();
+                if (masked > 0) {
+                    std::fill(ptr + maskCols, ptr + maskCols + std::min(masked, maskCols),
+                              std::numeric_limits<float>::lowest());
+                }
+                return attentionMask;
+            }
             MaskRequest req;
             req.seqLen   = seq_len;
             req.kvSeqLen = kv_seq_len;

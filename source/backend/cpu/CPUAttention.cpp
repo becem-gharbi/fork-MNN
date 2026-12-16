@@ -112,12 +112,13 @@ static void _maskQK(float* qkPacked, const float* scale, size_t seqLen, size_t p
         return;
     }
 
-    int gapLen = (mask->elementSize() == (seqLen + padKvSeqLen) * (kvSeqLen + padKvSeqLen))
-                     ? 0
-                     : static_cast<int>(kvSeqLen - seqLen);
+    const bool exactWidth = mask->elementSize() == (seqLen + padKvSeqLen) * (kvSeqLen + padKvSeqLen);
+    const int maskDims = mask->dimensions();
+    const int maskLastDim = maskDims > 0 ? mask->length(maskDims - 1) : 0;
+    const bool capacityWidth = !exactWidth && padKvSeqLen == 0 && seqLen == 1 && maskLastDim >= kvSeqLen;
+    int gapLen = (exactWidth || capacityWidth) ? 0 : static_cast<int>(kvSeqLen - seqLen);
     auto maskPtr = mask->host<T>();
-    auto maskCols = (mask->elementSize() == (seqLen + padKvSeqLen) * (kvSeqLen + padKvSeqLen)) ? kvSeqLen + padKvSeqLen
-                                                                                               : seqLen + padKvSeqLen;
+    auto maskCols = exactWidth ? kvSeqLen + padKvSeqLen : (capacityWidth ? maskLastDim : seqLen + padKvSeqLen);
     for (int i = 0; i < processedKvSeqDivPack; ++i) {
         T* blockDataPtr = source + (i * seqLen * pack);
 
