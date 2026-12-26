@@ -514,16 +514,40 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
     _linearAttentionDims(inputs[0], batch, convDim, seqLen);
     const bool loadingFromDisk =
         mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0;
+    const bool restorePromptSnapshot =
+        mMeta != nullptr && mMeta->prompt_snapshot_op == KVMeta::PromptSnapshotRestore &&
+        mMeta->prompt_snapshot_cursor < mMeta->prompt_snapshot_layers.size();
+    if (restorePromptSnapshot) {
+        const auto& layer = mMeta->prompt_snapshot_layers[mMeta->prompt_snapshot_cursor++];
+        const bool convMatches = mStateCache->mConvState.get() == nullptr
+                                     ? layer.conv_state.empty()
+                                     : layer.conv_state.size() == mStateCache->mConvState->elementSize();
+        const bool recurrentMatches =
+            mStateCache->mRecurrentState.get() == nullptr
+                ? layer.recurrent_state.empty()
+                : layer.recurrent_state.size() == mStateCache->mRecurrentState->elementSize();
+        if (!convMatches || !recurrentMatches) {
+            MNN_ERROR("CPULinearAttention: prompt snapshot state size mismatch on restore\n");
+            return NOT_SUPPORT;
+        }
+        if (mStateCache->mConvState.get() != nullptr && !layer.conv_state.empty()) {
+            ::memcpy(mStateCache->mConvState->host<int8_t>(), layer.conv_state.data(), layer.conv_state.size());
+        }
+        if (mStateCache->mRecurrentState.get() != nullptr && !layer.recurrent_state.empty()) {
+            ::memcpy(mStateCache->mRecurrentState->host<int8_t>(), layer.recurrent_state.data(),
+                     layer.recurrent_state.size());
+        }
+    }
     // The recurrent state folds every past token, so it can only continue, reset, or be restored from disk.
     if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0) &&
-        !loadingFromDisk) {
+        !loadingFromDisk && !restorePromptSnapshot) {
         MNN_ERROR("CPULinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
                   mMeta->previous);
         return NOT_SUPPORT;
     }
     // Checked here rather than in onResize, which is skipped when shapes are unchanged.
     const bool resetHistory = mMeta == nullptr ? seqLen > 1 : mMeta->previous == mMeta->remove;
-    if (resetHistory && !loadingFromDisk) {
+    if (resetHistory && !loadingFromDisk && !restorePromptSnapshot) {
         if (mStateCache->mConvState.get() != nullptr) {
             ::memset(mStateCache->mConvState->host<int8_t>(), 0, mStateCache->mConvState->elementSize());
         }
@@ -659,6 +683,26 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
                     MNN_PRINT("CPULinearAttention: Failed to create prefix cache file: %s\n", pathv.c_str());
                 }
             }
+        }
+    }
+
+    if (mMeta != nullptr && mMeta->prompt_snapshot_op == KVMeta::PromptSnapshotSave) {
+        const size_t index = mMeta->prompt_snapshot_cursor++;
+        if (index >= mMeta->prompt_snapshot_layers.size()) {
+            mMeta->prompt_snapshot_layers.resize(index + 1);
+        }
+        auto& layer = mMeta->prompt_snapshot_layers[index];
+        layer.conv_state.clear();
+        layer.recurrent_state.clear();
+        if (mStateCache->mConvState.get() != nullptr) {
+            const auto* src = mStateCache->mConvState->host<int8_t>();
+            const size_t bytes = mStateCache->mConvState->elementSize();
+            layer.conv_state.assign(src, src + bytes);
+        }
+        if (mStateCache->mRecurrentState.get() != nullptr) {
+            const auto* src = mStateCache->mRecurrentState->host<int8_t>();
+            const size_t bytes = mStateCache->mRecurrentState->elementSize();
+            layer.recurrent_state.assign(src, src + bytes);
         }
     }
 

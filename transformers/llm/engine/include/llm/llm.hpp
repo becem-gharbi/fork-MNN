@@ -346,6 +346,9 @@ private:
     // Prompt cache state
     std::string mCachedPromptText;
     void updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before);
+    std::vector<int> promptSnapshotPrefixTokens(const ChatMessages& chat_prompts, const std::string& prompt,
+                                                const std::vector<int>& full_tokens, bool add_special_tokens);
+    void resetPromptSnapshot();
 };
 
 // Embedding start

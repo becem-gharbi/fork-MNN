@@ -12,9 +12,15 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 
 namespace MNN {
+
+struct PromptSnapshotLayer {
+    std::vector<int8_t> conv_state;
+    std::vector<int8_t> recurrent_state;
+};
 
 struct KVMeta {
     enum {
@@ -22,6 +28,11 @@ struct KVMeta {
         PendingWrite,
         PendingRead
     } file_operation;
+    enum PromptSnapshotOperation {
+        PromptSnapshotNone = 0,
+        PromptSnapshotSave,
+        PromptSnapshotRestore
+    };
     size_t block = 4096;
     size_t previous = 0;
     size_t remove = 0;
@@ -40,6 +51,10 @@ struct KVMeta {
     // Verify block length for this forward; recurrent-state ops must defer their state update
     int spec_block = 0; // 0 means an ordinary prefill/decode
     size_t capacity = 0;
+    int prompt_snapshot_op = PromptSnapshotNone;
+    size_t prompt_snapshot_tokens = 0;
+    size_t prompt_snapshot_cursor = 0;
+    std::vector<PromptSnapshotLayer> prompt_snapshot_layers;
     int computeReverseSize() const {
         int sum = 0;
         for (int i=0; i<n_reserve; ++i) {

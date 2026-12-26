@@ -1099,6 +1099,7 @@ void Llm::reset() {
     mContext->audio_input_s = 0.0f;
     mMeta->remove = mMeta->previous;
     mCachedPromptText.clear();
+    resetPromptSnapshot();
 }
 
 void Llm::generate_init(std::ostream* os, const char* end_with) {
@@ -1148,6 +1149,7 @@ void Llm::eraseHistory(size_t begin, size_t end) {
     if (mMeta->remove != 0) {
         MNN_ERROR("MNN-LLM: erase history hasn't been executed by response, override erase info\n");
     }
+    resetPromptSnapshot();
     if (begin > 0 || end < mMeta->previous) {
         if (mHasLinearAttention < 0) {
             bool graphValid = false;
@@ -1497,6 +1499,59 @@ void Llm::response(const std::string& user_content, std::ostream* os, const char
     response(input_ids, os, end_with, max_new_tokens);
 }
 
+std::vector<int> Llm::promptSnapshotPrefixTokens(const ChatMessages& chat_prompts, const std::string& prompt,
+                                                 const std::vector<int>& full_tokens, bool add_special_tokens) {
+    auto tokenizeCandidate = [&](const std::string& candidate) -> std::vector<int> {
+        if (candidate.empty() || candidate.size() >= prompt.size() ||
+            prompt.compare(0, candidate.size(), candidate) != 0) {
+            return {};
+        }
+        auto tokens = tokenizer_encode(candidate, add_special_tokens);
+        if (tokens.empty() || tokens.size() >= full_tokens.size() ||
+            !std::equal(tokens.begin(), tokens.end(), full_tokens.begin())) {
+            return {};
+        }
+        return tokens;
+    };
+
+    ChatMessages prefix_messages;
+    for (const auto& message : chat_prompts) {
+        if (message.first != "system") {
+            break;
+        }
+        prefix_messages.push_back(message);
+    }
+    if (!prefix_messages.empty()) {
+        auto tokens = tokenizeCandidate(mTokenizer->apply_chat_template(prefix_messages, false));
+        if (!tokens.empty()) {
+            return tokens;
+        }
+    }
+
+    // Wrapped single-user prompts (rendered upstream) still begin with the model's system header.
+    const std::string system_header = "<|im_start|>system\n";
+    const std::string end_marker = "<|im_end|>";
+    const size_t header_pos = prompt.find(system_header);
+    if (header_pos != std::string::npos) {
+        const size_t end_pos = prompt.find(end_marker, header_pos + system_header.size());
+        if (end_pos != std::string::npos) {
+            size_t prefix_len = end_pos + end_marker.size();
+            if (prefix_len < prompt.size() && prompt[prefix_len] == '\n') {
+                prefix_len++;
+            }
+            return tokenizeCandidate(prompt.substr(0, prefix_len));
+        }
+    }
+    return {};
+}
+
+void Llm::resetPromptSnapshot() {
+    mMeta->prompt_snapshot_op = KVMeta::PromptSnapshotNone;
+    mMeta->prompt_snapshot_tokens = 0;
+    mMeta->prompt_snapshot_cursor = 0;
+    mMeta->prompt_snapshot_layers.clear();
+}
+
 void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const char* end_with, int max_new_tokens) {
     CHECK_LLM_RUNNING(mContext);
     MNN::Express::ExecutorScope s(mExecutor);
@@ -1505,111 +1560,110 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
     }
     std::string prompt = apply_chat_template(chat_prompts);
     const bool add_special_tokens = mTokenizer->chat_template().empty();
+    std::vector<int> full_tokens = tokenizer_encode(prompt, add_special_tokens);
+    if (full_tokens.empty()) {
+        MNN_ERROR("[Error]: empty input_ids after tokenizer_encode in Llm::response(ChatMessages)\n");
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return;
+    }
+    const bool prompt_cache = mConfig->prompt_cache();
+    const bool can_snapshot =
+        prompt_cache && mConfig->reuse_kv() && mConfig->backend_type() == "cpu" && mBlockSize == 0;
 
-    // Prompt cache: compare current prompt text against the previous turn's to
-    // find the common prefix, then only tokenize and prefill the new suffix.
-    if (mConfig->prompt_cache() && !mCachedPromptText.empty()) {
-        // Use add_generation_prompt=false for comparison to avoid enable_thinking
-        // asymmetry: the template adds <think> to the LAST assistant message only
-        // when true. Using false renders all messages consistently.
-        std::string prompt_for_compare = mTokenizer->apply_chat_template(chat_prompts, false);
-        size_t text_common = 0;
-        size_t text_max = std::min(mCachedPromptText.size(), prompt_for_compare.size());
-        while (text_common < text_max && mCachedPromptText[text_common] == prompt_for_compare[text_common])
-            text_common++;
-
-        // If history was trimmed (text_common < cached), fall back to full
-        // re-prefill rather than conditioning on stale KV entries.
-        if (text_common < mCachedPromptText.size() || !preparePromptCache(prompt)) {
-            // History was trimmed — clear all stale state and do full re-prefill.
-            mCachedPromptText.clear();
-            mContext->all_seq_len = 0;
-            {
-                std::lock_guard<std::mutex> _l(mContext->mutex);
-                mContext->history_tokens.clear();
+    if (prompt_cache && mContext->all_seq_len > 0 && preparePromptCache(prompt)) {
+        const size_t cached_len = static_cast<size_t>(mContext->all_seq_len);
+        size_t common = 0;
+        {
+            std::lock_guard<std::mutex> _l(mContext->mutex);
+            const auto& history = mContext->history_tokens;
+            const size_t limit = std::min({cached_len, history.size(), full_tokens.size()});
+            while (common < limit && history[common] == full_tokens[common]) {
+                common++;
             }
-            mMeta->remove = mMeta->previous;
-            std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
-            size_t history_before = input_ids.size(); // generate() pushes these first
-            response(input_ids, os, end_with, max_new_tokens);
-            if (mConfig->prompt_cache()) {
+        }
+        if (common > 0 && common < full_tokens.size() && mMeta->remove == 0) {
+            if (common == cached_len) {
+                std::vector<int> delta(full_tokens.begin() + common, full_tokens.end());
+
+                int saved_all_seq_len = mContext->all_seq_len;
+                std::vector<int> saved_history;
+                {
+                    std::lock_guard<std::mutex> _l(mContext->mutex);
+                    saved_history = std::move(mContext->history_tokens);
+                }
+                size_t saved_previous = mMeta->previous;
+                size_t saved_remove = mMeta->remove;
+                generate_init(os, end_with);
+                mContext->all_seq_len = saved_all_seq_len;
+                {
+                    std::lock_guard<std::mutex> _l(mContext->mutex);
+                    mContext->history_tokens = std::move(saved_history);
+                }
+                mMeta->previous = saved_previous;
+                mMeta->remove = saved_remove;
+                CHECK_LLM_RUNNING(mContext);
+                size_t history_before = mContext->history_tokens.size() + delta.size();
+                generate(delta, max_new_tokens);
                 updateCachedPromptText(chat_prompts, history_before);
+                return;
             }
-            return;
+            const size_t snapshot_len = mMeta->prompt_snapshot_tokens;
+            if (can_snapshot && snapshot_len > 0 && snapshot_len <= common && snapshot_len <= mMeta->previous) {
+                std::vector<int> prefix_tokens(full_tokens.begin(), full_tokens.begin() + snapshot_len);
+                std::vector<int> suffix(full_tokens.begin() + snapshot_len, full_tokens.end());
+                const size_t saved_previous = mMeta->previous;
+                generate_init(os, end_with);
+                mContext->all_seq_len = static_cast<int>(snapshot_len);
+                {
+                    std::lock_guard<std::mutex> _l(mContext->mutex);
+                    mContext->history_tokens = std::move(prefix_tokens);
+                }
+                mMeta->previous = saved_previous;
+                mMeta->remove = saved_previous - snapshot_len;
+                mMeta->prompt_snapshot_cursor = 0;
+                mMeta->prompt_snapshot_op = KVMeta::PromptSnapshotRestore;
+                CHECK_LLM_RUNNING(mContext);
+                size_t history_before = mContext->history_tokens.size() + suffix.size();
+                generate(suffix, max_new_tokens);
+                mMeta->prompt_snapshot_op = KVMeta::PromptSnapshotNone;
+                updateCachedPromptText(chat_prompts, history_before);
+                return;
+            }
         }
+    }
 
-        // Tokenize the full prompt and split at a token boundary rather than
-        // tokenizing a text substring (which can land mid-token for BPE/UTF-8).
-        std::vector<int> full_tokens = tokenizer_encode(prompt, add_special_tokens);
-        // Template control tokens correspond to text bytes; only skip automatically inserted tokens.
-        size_t prefix_count = tokenizer_encode("", add_special_tokens).size();
-        size_t char_pos = 0;
-        size_t token_split = prefix_count; // start after prefix tokens
-        for (size_t i = prefix_count; i < full_tokens.size(); i++) {
-            std::string piece = tokenizer_decode(full_tokens[i]);
-            if (char_pos + piece.size() > text_common)
-                break;
-            char_pos += piece.size();
-            token_split++;
-        }
-        std::vector<int> delta(full_tokens.begin() + token_split, full_tokens.end());
-        MNN_PRINT("[prompt_cache] cached=%d, compare=%d, common=%d, token_split=%d, delta=%d\n",
-                  (int)mCachedPromptText.size(), (int)prompt_for_compare.size(), (int)text_common, (int)token_split,
-                  (int)delta.size());
-
-        // Save/restore KV state across generate_init — only the delta path
-        // should preserve KV; other response() overloads clear as normal.
-        // Also preserve mMeta->remove so that a pending eraseHistory() (from
-        // a prior cancelled decode) is not silently cleared before sync().
-        int saved_all_seq_len = mContext->all_seq_len;
-        std::vector<int> saved_history;
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            saved_history = std::move(mContext->history_tokens);
-        }
-        size_t saved_previous = mMeta->previous;
-        size_t saved_remove = mMeta->remove;
+    // Full prefill. Clear any existing KV state before rebuilding from scratch;
+    // generate_init() only clears KV when reuse_kv=false.
+    mCachedPromptText.clear();
+    mContext->all_seq_len = 0;
+    {
+        std::lock_guard<std::mutex> _l(mContext->mutex);
+        mContext->history_tokens.clear();
+    }
+    mMeta->remove = mMeta->previous;
+    resetPromptSnapshot();
+    size_t history_before = full_tokens.size();
+    std::vector<int> snapshot_prefix_tokens;
+    if (can_snapshot) {
+        snapshot_prefix_tokens = promptSnapshotPrefixTokens(chat_prompts, prompt, full_tokens, add_special_tokens);
+    }
+    if (!snapshot_prefix_tokens.empty()) {
+        const size_t snapshot_len = snapshot_prefix_tokens.size();
+        std::vector<int> suffix(full_tokens.begin() + snapshot_len, full_tokens.end());
+        mMeta->prompt_snapshot_tokens = snapshot_len;
+        mMeta->prompt_snapshot_cursor = 0;
+        mMeta->prompt_snapshot_op = KVMeta::PromptSnapshotSave;
         generate_init(os, end_with);
-        mContext->all_seq_len = saved_all_seq_len;
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->history_tokens = std::move(saved_history);
-        }
-        mMeta->previous = saved_previous;
-        mMeta->remove = saved_remove;
         CHECK_LLM_RUNNING(mContext);
-        // history_before must account for the delta tokens that generate()
-        // pushes into history_tokens before decode starts, so that
-        // updateCachedPromptText only sees the assistant response tokens.
-        size_t history_before = mContext->history_tokens.size() + delta.size();
-        generate(delta, max_new_tokens);
-
-        // Update cache after generation so non-Android callers (llm_demo,
-        // mls) don't need to call syncPromptCache() externally.
+        generate(snapshot_prefix_tokens, 0);
+        mMeta->prompt_snapshot_op = KVMeta::PromptSnapshotNone;
+        CHECK_LLM_RUNNING(mContext);
+        generate(suffix, max_new_tokens);
         updateCachedPromptText(chat_prompts, history_before);
     } else {
-        // First turn or prompt_cache disabled: full tokenization, full prefill.
-        // Clear any existing KV state before a full re-prefill. generate_init()
-        // only clears KV when reuse_kv=false, so handle reuse_kv=true here.
-        if (mContext->all_seq_len > 0) {
-            mContext->all_seq_len = 0;
-            {
-                std::lock_guard<std::mutex> _l(mContext->mutex);
-                mContext->history_tokens.clear();
-            }
-            mMeta->remove = mMeta->previous;
-        }
-        std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
-        // history_before accounts for input_ids that generate() pushes first
-        size_t history_before = input_ids.size();
-        response(input_ids, os, end_with, max_new_tokens);
-        if (mConfig->prompt_cache()) {
+        response(full_tokens, os, end_with, max_new_tokens);
+        if (prompt_cache) {
             updateCachedPromptText(chat_prompts, history_before);
-        } else {
-            // Cache text must not survive while caching is disabled —
-            // if re-enabled later, stale text would mismatch the KV state
-            // that was rebuilt from scratch on each turn while disabled.
-            mCachedPromptText.clear();
         }
     }
 }
@@ -1772,16 +1826,14 @@ void Llm::completePrefixWrite() {
 
 bool Llm::reuse_kv() { return mConfig->reuse_kv(); }
 
-bool Llm::preparePromptCache(const std::string& prompt) {
+bool Llm::preparePromptCache(const std::string&) {
     if (!mConfig->prompt_cache_preserve_template()) {
         return true;
     }
-    const auto tokens = Llm::tokenizer_encode(prompt);
     const size_t cached = mContext->all_seq_len;
     std::lock_guard<std::mutex> lock(mContext->mutex);
     auto& history = mContext->history_tokens;
-    if (mMeta->remove != 0 || cached == 0 || cached >= tokens.size() || cached > history.size() ||
-        !std::equal(history.begin(), history.begin() + cached, tokens.begin())) {
+    if (mMeta->remove != 0 || cached == 0 || cached > history.size()) {
         return false;
     }
     history.resize(cached);
